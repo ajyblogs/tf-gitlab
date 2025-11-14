@@ -1,0 +1,150 @@
+#========================================
+# FILE: .gitlab-ci.yml
+#========================================
+stages:
+  - validate
+  - plan
+  - apply
+  - destroy
+
+variables:
+  TF_ROOT: ${CI_PROJECT_DIR}
+  TF_VERSION: "1.6.0"
+  AWS_DEFAULT_REGION: "us-east-1"
+
+.terraform_base:
+  image:
+    name: hashicorp/terraform:${TF_VERSION}
+    entrypoint: [""]
+  before_script:
+    - cd ${TF_ROOT}
+    - terraform --version
+    # Assume role based on environment
+    - |
+      if [ "$ENVIRONMENT" = "dev" ]; then
+        export AWS_ROLE_ARN="${AWS_ROLE_ARN_DEV}"
+      elif [ "$ENVIRONMENT" = "staging" ]; then
+        export AWS_ROLE_ARN="${AWS_ROLE_ARN_STAGING}"
+      elif [ "$ENVIRONMENT" = "prod" ]; then
+        export AWS_ROLE_ARN="${AWS_ROLE_ARN_PROD}"
+      fi
+    - echo "Assuming role ${AWS_ROLE_ARN} for ${ENVIRONMENT}"
+    # Get temporary credentials using STS
+    - |
+      CREDENTIALS=$(aws sts assume-role \
+        --role-arn ${AWS_ROLE_ARN} \
+        --role-session-name gitlab-terraform-${ENVIRONMENT}-${CI_PIPELINE_ID} \
+        --duration-seconds 3600 \
+        --output json)
+    - export AWS_ACCESS_KEY_ID=$(echo $CREDENTIALS | jq -r '.Credentials.AccessKeyId')
+    - export AWS_SECRET_ACCESS_KEY=$(echo $CREDENTIALS | jq -r '.Credentials.SecretAccessKey')
+    - export AWS_SESSION_TOKEN=$(echo $CREDENTIALS | jq -r '.Credentials.SessionToken')
+    - terraform init -backend-config="key=${ENVIRONMENT}/terraform.tfstate"
+
+# Validate stage
+validate:
+  stage: validate
+  extends: .terraform_base
+  script:
+    - terraform fmt -check -recursive
+    - terraform validate
+  parallel:
+    matrix:
+      - ENVIRONMENT: [dev, staging, prod]
+  only:
+    - merge_requests
+    - main
+
+# Plan stage
+plan:dev:
+  stage: plan
+  extends: .terraform_base
+  variables:
+    ENVIRONMENT: dev
+  script:
+    - terraform plan -var-file=environments/dev.tfvars -out=tfplan
+  artifacts:
+    paths:
+      - ${TF_ROOT}/tfplan
+    expire_in: 1 week
+  only:
+    - merge_requests
+    - main
+
+plan:staging:
+  stage: plan
+  extends: .terraform_base
+  variables:
+    ENVIRONMENT: staging
+  script:
+    - terraform plan -var-file=environments/staging.tfvars -out=tfplan
+  artifacts:
+    paths:
+      - ${TF_ROOT}/tfplan
+    expire_in: 1 week
+  only:
+    - main
+
+plan:prod:
+  stage: plan
+  extends: .terraform_base
+  variables:
+    ENVIRONMENT: prod
+  script:
+    - terraform plan -var-file=environments/prod.tfvars -out=tfplan
+  artifacts:
+    paths:
+      - ${TF_ROOT}/tfplan
+    expire_in: 1 week
+  only:
+    - main
+
+# Apply stage
+apply:dev:
+  stage: apply
+  extends: .terraform_base
+  variables:
+    ENVIRONMENT: dev
+  script:
+    - terraform apply -auto-approve tfplan
+  dependencies:
+    - plan:dev
+  when: manual
+  only:
+    - main
+
+apply:staging:
+  stage: apply
+  extends: .terraform_base
+  variables:
+    ENVIRONMENT: staging
+  script:
+    - terraform apply -auto-approve tfplan
+  dependencies:
+    - plan:staging
+  when: manual
+  only:
+    - main
+
+apply:prod:
+  stage: apply
+  extends: .terraform_base
+  variables:
+    ENVIRONMENT: prod
+  script:
+    - terraform apply -auto-approve tfplan
+  dependencies:
+    - plan:prod
+  when: manual
+  only:
+    - main
+
+# Destroy stage (manual only)
+destroy:
+  stage: destroy
+  extends: .terraform_base
+  script:
+    - terraform destroy -auto-approve
+  when: manual
+  only:
+    - main
